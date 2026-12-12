@@ -778,8 +778,8 @@ def forum_login():
     if not u or not check_password_hash(u[1], password):
         c.close(); return jsonify({"error": "Неверный ник или пароль"}), 401
     token = secrets.token_urlsafe(24)
-    c.execute("UPDATE forum_users SET token=?, admin=CASE WHEN lower(nick)='erik' THEN 1 ELSE admin END WHERE nick=?", (token, nick)); c.commit(); c.close()
-    return jsonify({"ok": True, "token": token, "nick": u[0], "color": u[2], "avatar": u[3], "admin": (1 if u[0].lower()=="erik" else u[4] or 0), "bio": u[5] or ""})
+    c.execute("UPDATE forum_users SET token=?, admin=CASE WHEN lower(nick)='erik' THEN 1 ELSE admin END, avatar=CASE WHEN lower(nick)='erik' AND avatar NOT IN ('erik1','erik2') THEN 'erik1' ELSE avatar END WHERE nick=?", (token, nick)); c.commit(); c.close()
+    return jsonify({"ok": True, "token": token, "nick": u[0], "color": u[2], "avatar": (u[3] if u[3] in ("erik1","erik2") else "erik1") if u[0].lower()=="erik" else u[3], "admin": (1 if u[0].lower()=="erik" else u[4] or 0), "bio": u[5] or ""})
 
 @app.route("/api/forum/profile", methods=["POST"])  # forum bio
 def forum_profile():
