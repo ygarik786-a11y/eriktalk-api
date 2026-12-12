@@ -30,6 +30,11 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS vmsgs (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER, nick TEXT, color TEXT, text TEXT, ts REAL, admin INTEGER DEFAULT 0)")
     c.execute("CREATE TABLE IF NOT EXISTS forum_topics (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, nick TEXT, color TEXT, avatar TEXT, admin INTEGER DEFAULT 0, created REAL, updated REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS forum_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, nick TEXT, color TEXT, avatar TEXT, text TEXT, admin INTEGER DEFAULT 0, ts REAL)")
+    for col in ("category TEXT DEFAULT 'chat'", "views INTEGER DEFAULT 0", "pinned INTEGER DEFAULT 0"):
+        try:
+            c.execute(f"ALTER TABLE forum_topics ADD COLUMN {col}")
+        except Exception:
+            pass
     for tbl in ("msgs", "online"):
         try:
             c.execute(f"ALTER TABLE {tbl} ADD COLUMN admin INTEGER DEFAULT 0")
@@ -699,6 +704,9 @@ def _forum_avatar(v):
 
 def _forum_seed(c):
     c.execute("UPDATE forum_topics SET title='🎄 Добро пожаловать на E.Y.L Forum!' WHERE title='🎄 Добро пожаловать на мини-форум!'")
+    c.execute("UPDATE forum_topics SET pinned=1, category='newyear' WHERE id=1")
+    c.execute("UPDATE forum_topics SET category='newyear' WHERE id=2")
+    c.execute("UPDATE forum_topics SET category='games' WHERE id=3")
     c.commit()
     if c.execute("SELECT COUNT(*) FROM forum_topics").fetchone()[0]:
         return
@@ -724,14 +732,15 @@ def forum_topics():
     c = db()
     _forum_seed(c)
     rows = c.execute(
-        "SELECT t.id,t.title,t.nick,t.color,t.avatar,t.admin,t.created,t.updated,"
+        "SELECT t.id,t.title,t.nick,t.color,t.avatar,t.admin,t.created,t.updated,t.category,t.views,t.pinned,"
         "(SELECT COUNT(*) FROM forum_posts p WHERE p.topic_id=t.id),"
         "(SELECT nick FROM forum_posts p WHERE p.topic_id=t.id ORDER BY p.id DESC LIMIT 1) "
-        "FROM forum_topics t ORDER BY t.updated DESC LIMIT 100").fetchall()
+        "FROM forum_topics t ORDER BY t.pinned DESC, t.updated DESC LIMIT 200").fetchall()
     c.close()
     return jsonify([{"id": r[0], "title": r[1], "nick": r[2], "color": r[3], "avatar": r[4] or "",
-                     "admin": r[5] or 0, "created": r[6], "updated": r[7], "posts": r[8],
-                     "last_nick": r[9] or r[2]} for r in rows])
+                     "admin": r[5] or 0, "created": r[6], "updated": r[7], "category": r[8] or "chat",
+                     "views": r[9] or 0, "pinned": r[10] or 0, "posts": r[11],
+                     "last_nick": r[12] or r[2]} for r in rows])
 
 
 @app.route("/api/forum/topics", methods=["POST"])
@@ -740,6 +749,9 @@ def forum_topic_create():
     nick = (str(d.get("nick") or "Гость").strip() or "Гость")[:20]
     color = (str(d.get("color") or "#4CAF50"))[:10]
     title = str(d.get("title") or "").strip()[:90]
+    category = str(d.get("category") or "chat")
+    if category not in ("newyear", "chat", "games", "tech", "movies", "help"):
+        category = "chat"
     text = str(d.get("text") or "").strip()[:1500]
     if not title or not text:
         return jsonify({"ok": False, "error": "empty"}), 400
@@ -753,8 +765,8 @@ def forum_topic_create():
     is_admin = 1 if _pin_ok(c, d.get("pin")) else 0
     avatar = _forum_avatar(d.get("avatar"))
     now = time.time()
-    cur = c.execute("INSERT INTO forum_topics (title,nick,color,avatar,admin,created,updated) VALUES (?,?,?,?,?,?,?)",
-                    (title, nick, color, avatar, is_admin, now, now))
+    cur = c.execute("INSERT INTO forum_topics (title,nick,color,avatar,admin,created,updated,category) VALUES (?,?,?,?,?,?,?,?)",
+                    (title, nick, color, avatar, is_admin, now, now, category))
     tid = cur.lastrowid
     c.execute("INSERT INTO forum_posts (topic_id,nick,color,avatar,text,admin,ts) VALUES (?,?,?,?,?,?,?)",
               (tid, nick, color, avatar, text, is_admin, now))
@@ -767,7 +779,9 @@ def forum_topic_create():
 def forum_topic_get(tid):
     c = db()
     _forum_seed(c)
-    t = c.execute("SELECT id,title,nick,color,avatar,admin,created,updated FROM forum_topics WHERE id=?", (tid,)).fetchone()
+    c.execute("UPDATE forum_topics SET views=COALESCE(views,0)+1 WHERE id=?", (tid,))
+    c.commit()
+    t = c.execute("SELECT id,title,nick,color,avatar,admin,created,updated,category,views,pinned FROM forum_topics WHERE id=?", (tid,)).fetchone()
     if not t:
         c.close()
         return jsonify({"ok": False, "error": "no topic"}), 404
@@ -775,7 +789,7 @@ def forum_topic_get(tid):
                      (tid,)).fetchall()
     c.close()
     return jsonify({"topic": {"id": t[0], "title": t[1], "nick": t[2], "color": t[3], "avatar": t[4] or "",
-                              "admin": t[5] or 0, "created": t[6], "updated": t[7]},
+                              "admin": t[5] or 0, "created": t[6], "updated": t[7], "category": t[8] or "chat", "views": t[9] or 0, "pinned": t[10] or 0},
                     "posts": [{"id": r[0], "nick": r[1], "color": r[2], "avatar": r[3] or "", "text": r[4],
                                "admin": r[5] or 0, "ts": r[6]} for r in rows]})
 
