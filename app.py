@@ -1,4 +1,8 @@
 from flask import Flask, request, jsonify
+from werkzeug.security import generate_password_hash, check_password_hash
+import secrets
+from werkzeug.security import generate_password_hash, check_password_hash
+import secrets
 import sqlite3, time, os, hashlib, secrets
 
 app = Flask(__name__)
@@ -29,6 +33,7 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS vsignals (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER, from_nick TEXT, to_nick TEXT, kind TEXT, payload TEXT, ts REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS vmsgs (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER, nick TEXT, color TEXT, text TEXT, ts REAL, admin INTEGER DEFAULT 0)")
     c.execute("CREATE TABLE IF NOT EXISTS forum_topics (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, nick TEXT, color TEXT, avatar TEXT, admin INTEGER DEFAULT 0, created REAL, updated REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS forum_users (id INTEGER PRIMARY KEY AUTOINCREMENT, nick TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL, color TEXT, avatar TEXT, admin INTEGER DEFAULT 0, token TEXT, created REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS forum_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, nick TEXT, color TEXT, avatar TEXT, text TEXT, admin INTEGER DEFAULT 0, ts REAL)")
     for col in ("category TEXT DEFAULT 'chat'", "views INTEGER DEFAULT 0", "pinned INTEGER DEFAULT 0"):
         try:
@@ -727,6 +732,49 @@ def _forum_seed(c):
     c.commit()
 
 
+
+def _forum_user(c, d):
+    token = str((d or {}).get("token") or "")
+    if not token:
+        return None
+    return c.execute("SELECT nick,color,avatar,admin FROM forum_users WHERE token=?", (token,)).fetchone()
+
+@app.route("/api/forum/register", methods=["POST"])
+def forum_register():
+    d = request.get_json(force=True, silent=True) or {}
+    nick = str(d.get("nick") or "").strip()[:20]
+    password = str(d.get("password") or "")
+    if len(nick) < 2 or len(password) < 4:
+        return jsonify({"error": "Ник от 2 букв, пароль от 4 символов"}), 400
+    c = db()
+    if _is_banned(c, nick):
+        c.close(); return jsonify({"error": "Этот ник заблокирован"}), 403
+    color = (str(d.get("color") or "#4CAF50"))[:10]
+    avatar = _forum_avatar(d.get("avatar"))
+    is_admin = 1 if _pin_ok(c, d.get("pin")) else 0
+    token = secrets.token_urlsafe(24)
+    try:
+        c.execute("INSERT INTO forum_users (nick,pass_hash,color,avatar,admin,token,created) VALUES (?,?,?,?,?,?,?)",
+                  (nick, generate_password_hash(password), color, avatar, is_admin, token, time.time()))
+        c.commit()
+    except Exception:
+        c.close(); return jsonify({"error": "Такой ник уже занят"}), 409
+    c.close()
+    return jsonify({"ok": True, "token": token, "nick": nick, "color": color, "avatar": avatar, "admin": is_admin})
+
+@app.route("/api/forum/login", methods=["POST"])
+def forum_login():
+    d = request.get_json(force=True, silent=True) or {}
+    nick = str(d.get("nick") or "").strip()[:20]
+    password = str(d.get("password") or "")
+    c = db()
+    u = c.execute("SELECT nick,pass_hash,color,avatar,admin FROM forum_users WHERE nick=?", (nick,)).fetchone()
+    if not u or not check_password_hash(u[1], password):
+        c.close(); return jsonify({"error": "Неверный ник или пароль"}), 401
+    token = secrets.token_urlsafe(24)
+    c.execute("UPDATE forum_users SET token=? WHERE nick=?", (token, nick)); c.commit(); c.close()
+    return jsonify({"ok": True, "token": token, "nick": u[0], "color": u[2], "avatar": u[3], "admin": u[4] or 0})
+
 @app.route("/api/forum/topics")
 def forum_topics():
     c = db()
@@ -746,8 +794,10 @@ def forum_topics():
 @app.route("/api/forum/topics", methods=["POST"])
 def forum_topic_create():
     d = request.get_json(force=True) or {}
-    nick = (str(d.get("nick") or "Гость").strip() or "Гость")[:20]
-    color = (str(d.get("color") or "#4CAF50"))[:10]
+    c0 = db(); user = _forum_user(c0, d); c0.close()
+    if not user:
+        return jsonify({"error": "Сначала зарегистрируйся или войди"}), 401
+    nick, color = user[0], user[1]
     title = str(d.get("title") or "").strip()[:90]
     category = str(d.get("category") or "chat")
     if category not in ("newyear", "chat", "games", "tech", "movies", "help"):
@@ -762,8 +812,8 @@ def forum_topic_create():
     if c.execute("SELECT COUNT(*) FROM forum_topics").fetchone()[0] >= 500:
         c.close()
         return jsonify({"ok": False, "error": "too many"}), 400
-    is_admin = 1 if _pin_ok(c, d.get("pin")) else 0
-    avatar = _forum_avatar(d.get("avatar"))
+    is_admin = user[3] or 0
+    avatar = user[2]
     now = time.time()
     cur = c.execute("INSERT INTO forum_topics (title,nick,color,avatar,admin,created,updated,category) VALUES (?,?,?,?,?,?,?,?)",
                     (title, nick, color, avatar, is_admin, now, now, category))
@@ -797,8 +847,10 @@ def forum_topic_get(tid):
 @app.route("/api/forum/topics/<int:tid>/posts", methods=["POST"])
 def forum_post_create(tid):
     d = request.get_json(force=True) or {}
-    nick = (str(d.get("nick") or "Гость").strip() or "Гость")[:20]
-    color = (str(d.get("color") or "#4CAF50"))[:10]
+    c0 = db(); user = _forum_user(c0, d); c0.close()
+    if not user:
+        return jsonify({"error": "Сначала зарегистрируйся или войди"}), 401
+    nick, color = user[0], user[1]
     text = str(d.get("text") or "").strip()[:1500]
     if not text:
         return jsonify({"ok": False, "error": "empty"}), 400
@@ -809,8 +861,8 @@ def forum_post_create(tid):
     if not c.execute("SELECT id FROM forum_topics WHERE id=?", (tid,)).fetchone():
         c.close()
         return jsonify({"ok": False, "error": "no topic"}), 404
-    is_admin = 1 if _pin_ok(c, d.get("pin")) else 0
-    avatar = _forum_avatar(d.get("avatar"))
+    is_admin = user[3] or 0
+    avatar = user[2]
     now = time.time()
     cur = c.execute("INSERT INTO forum_posts (topic_id,nick,color,avatar,text,admin,ts) VALUES (?,?,?,?,?,?,?)",
                     (tid, nick, color, avatar, text, is_admin, now))
