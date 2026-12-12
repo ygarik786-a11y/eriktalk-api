@@ -35,6 +35,10 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS forum_topics (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, nick TEXT, color TEXT, avatar TEXT, admin INTEGER DEFAULT 0, created REAL, updated REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS forum_users (id INTEGER PRIMARY KEY AUTOINCREMENT, nick TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL, color TEXT, avatar TEXT, admin INTEGER DEFAULT 0, token TEXT, created REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS forum_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, nick TEXT, color TEXT, avatar TEXT, text TEXT, admin INTEGER DEFAULT 0, ts REAL)")
+    try:
+        c.execute("ALTER TABLE forum_users ADD COLUMN bio TEXT DEFAULT ''")
+    except Exception:
+        pass
     for col in ("category TEXT DEFAULT 'chat'", "views INTEGER DEFAULT 0", "pinned INTEGER DEFAULT 0"):
         try:
             c.execute(f"ALTER TABLE forum_topics ADD COLUMN {col}")
@@ -737,7 +741,7 @@ def _forum_user(c, d):
     token = str((d or {}).get("token") or "")
     if not token:
         return None
-    return c.execute("SELECT nick,color,avatar,admin FROM forum_users WHERE token=?", (token,)).fetchone()
+    return c.execute("SELECT nick,color,avatar,admin,bio FROM forum_users WHERE token=?", (token,)).fetchone()
 
 @app.route("/api/forum/register", methods=["POST"])
 def forum_register():
@@ -768,12 +772,24 @@ def forum_login():
     nick = str(d.get("nick") or "").strip()[:20]
     password = str(d.get("password") or "")
     c = db()
-    u = c.execute("SELECT nick,pass_hash,color,avatar,admin FROM forum_users WHERE nick=?", (nick,)).fetchone()
+    u = c.execute("SELECT nick,pass_hash,color,avatar,admin,bio FROM forum_users WHERE nick=?", (nick,)).fetchone()
     if not u or not check_password_hash(u[1], password):
         c.close(); return jsonify({"error": "Неверный ник или пароль"}), 401
     token = secrets.token_urlsafe(24)
     c.execute("UPDATE forum_users SET token=?, admin=CASE WHEN lower(nick)='erik' THEN 1 ELSE admin END WHERE nick=?", (token, nick)); c.commit(); c.close()
-    return jsonify({"ok": True, "token": token, "nick": u[0], "color": u[2], "avatar": u[3], "admin": u[4] or 0})
+    return jsonify({"ok": True, "token": token, "nick": u[0], "color": u[2], "avatar": u[3], "admin": (1 if u[0].lower()=="erik" else u[4] or 0), "bio": u[5] or ""})
+
+@app.route("/api/forum/profile", methods=["POST"])  # forum bio
+def forum_profile():
+    d = request.get_json(force=True, silent=True) or {}
+    c = db(); user = _forum_user(c, d)
+    if not user:
+        c.close(); return jsonify({"error": "Сначала войди"}), 401
+    bio = str(d.get("bio") or "").strip()[:160]
+    avatar = _forum_avatar(d.get("avatar")) if d.get("avatar") else user[2]
+    c.execute("UPDATE forum_users SET bio=?, avatar=? WHERE token=?", (bio, avatar, str(d.get("token"))))
+    c.commit(); c.close()
+    return jsonify({"ok": True, "bio": bio, "avatar": avatar})
 
 @app.route("/api/forum/topics")
 def forum_topics():
