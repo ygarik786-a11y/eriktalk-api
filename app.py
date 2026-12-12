@@ -1,9 +1,18 @@
 from flask import Flask, request, jsonify
-from flask_cors import CORS
 import sqlite3, time, os, hashlib, secrets
 
 app = Flask(__name__)
-CORS(app)
+try:
+    from flask_cors import CORS
+    CORS(app)
+except Exception:
+    # flask-cors нет под рукой (например, AlwaysData) — те же CORS-заголовки вручную
+    @app.after_request
+    def _cors(resp):
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+        resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        return resp
 DB = os.path.join(os.path.dirname(__file__), "chat.db")
 
 
@@ -15,6 +24,12 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS tokens (token TEXT PRIMARY KEY, expires REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS bans (nick TEXT PRIMARY KEY, ts REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS vrooms (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, created REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS vpresence (room_id INTEGER, nick TEXT, color TEXT, joined REAL, ts REAL, muted INTEGER DEFAULT 0, admin INTEGER DEFAULT 0, PRIMARY KEY (room_id, nick))")
+    c.execute("CREATE TABLE IF NOT EXISTS vsignals (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER, from_nick TEXT, to_nick TEXT, kind TEXT, payload TEXT, ts REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS vmsgs (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER, nick TEXT, color TEXT, text TEXT, ts REAL, admin INTEGER DEFAULT 0)")
+    c.execute("CREATE TABLE IF NOT EXISTS forum_topics (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, nick TEXT, color TEXT, avatar TEXT, admin INTEGER DEFAULT 0, created REAL, updated REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS forum_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id INTEGER, nick TEXT, color TEXT, avatar TEXT, text TEXT, admin INTEGER DEFAULT 0, ts REAL)")
     for tbl in ("msgs", "online"):
         try:
             c.execute(f"ALTER TABLE {tbl} ADD COLUMN admin INTEGER DEFAULT 0")
@@ -412,10 +427,390 @@ def admin_clock_color():
     return jsonify({"ok": True})
 
 
+# ---------- Голосовые комнаты (рядом с ErikTalk, чат не тронут) ----------
+# Присутствие — как в чате: heartbeat-пинг + TTL. Сигналинг WebRTC — почтовый
+# ящик в БД (offer/answer/ice), клиент опрашивает inbox — как в комнатах E.Y.L.
+
+VOICE_FRESH = 12        # секунд без пинга — участник считается вышедшим
+VOICE_KEEP = 180        # старше этого presence/сигналы чистятся
+
+
+def _voice_room(c, room_id):
+    return c.execute("SELECT id,name,host,created FROM vrooms WHERE id=?", (room_id,)).fetchone()
+
+
+def _voice_touch(c, room_id, nick, color, pin, muted):
+    """Создать/обновить presence. Возвращает (канонический ник, joined) или None при бане."""
+    if _is_banned(c, nick):
+        return None
+    now = time.time()
+    is_admin = 1 if _pin_ok(c, pin) else 0
+    rows = c.execute("SELECT nick,joined FROM vpresence WHERE room_id=?", (room_id,)).fetchall()
+    canon, joined = nick, now
+    for (onick, ojoined) in rows:
+        if (onick or "").strip().lower() == nick.strip().lower():
+            canon, joined = onick, ojoined
+            break
+    c.execute("INSERT INTO vpresence (room_id,nick,color,joined,ts,muted,admin) VALUES (?,?,?,?,?,?,?) "
+              "ON CONFLICT(room_id,nick) DO UPDATE SET color=excluded.color, ts=excluded.ts, "
+              "muted=excluded.muted, admin=excluded.admin",
+              (room_id, canon, color, joined, now, 1 if muted else 0, is_admin))
+    c.execute("DELETE FROM vpresence WHERE ts < ?", (now - VOICE_KEEP,))
+    c.execute("DELETE FROM vsignals WHERE ts < ?", (now - VOICE_KEEP,))
+    return canon, joined
+
+
+def _voice_peers(c, room):
+    room_id, _name, host, _created = room
+    rows = c.execute("SELECT nick,color,joined,muted,admin FROM vpresence WHERE room_id=? AND ts>? ORDER BY joined",
+                     (room_id, time.time() - VOICE_FRESH)).fetchall()
+    return [{"nick": r[0], "color": r[1], "joined": r[2], "muted": r[3] or 0, "admin": r[4] or 0,
+             "host": 1 if (r[0] or "").strip().lower() == (host or "").strip().lower() else 0} for r in rows]
+
+
+@app.route("/api/voice/rooms")
+def voice_rooms_list():
+    c = db()
+    # пустые сутки — долой, чтобы список не зарастал
+    c.execute("DELETE FROM vrooms WHERE created < ? AND id NOT IN "
+              "(SELECT DISTINCT room_id FROM vpresence WHERE ts > ?)",
+              (time.time() - 86400, time.time() - VOICE_KEEP))
+    c.commit()
+    out = []
+    for (rid, name, host, created) in c.execute("SELECT id,name,host,created FROM vrooms ORDER BY created DESC LIMIT 50").fetchall():
+        cnt = c.execute("SELECT COUNT(*) FROM vpresence WHERE room_id=? AND ts>?",
+                        (rid, time.time() - VOICE_FRESH)).fetchone()[0]
+        out.append({"id": rid, "name": name, "host": host, "count": cnt, "created": created})
+    c.close()
+    return jsonify(out)
+
+
+@app.route("/api/voice/rooms", methods=["POST"])
+def voice_room_create():
+    d = request.get_json(force=True) or {}
+    name = (d.get("name") or "Комната")[:40].strip() or "Комната"
+    nick = (d.get("nick") or "Гость")[:20]
+    c = db()
+    if _is_banned(c, nick):
+        c.close()
+        return jsonify({"ok": False, "error": "banned"}), 403
+    if c.execute("SELECT COUNT(*) FROM vrooms").fetchone()[0] >= 100:
+        c.close()
+        return jsonify({"ok": False, "error": "too many rooms"}), 400
+    cur = c.execute("INSERT INTO vrooms (name,host,created) VALUES (?,?,?)", (name, nick, time.time()))
+    c.commit()
+    rid = cur.lastrowid
+    c.close()
+    return jsonify({"ok": True, "id": rid})
+
+
+@app.route("/api/voice/join", methods=["POST"])
+def voice_join():
+    d = request.get_json(force=True) or {}
+    try:
+        room_id = int(d.get("room_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad room"}), 400
+    nick = (d.get("nick") or "Гость")[:20]
+    color = (d.get("color") or "#4CAF50")[:10]
+    c = db()
+    room = _voice_room(c, room_id)
+    if not room:
+        c.close()
+        return jsonify({"ok": False, "error": "no room"}), 404
+    t = _voice_touch(c, room_id, nick, color, d.get("pin"), d.get("muted"))
+    if t is None:
+        c.close()
+        return jsonify({"ok": False, "error": "banned"}), 403
+    canon, joined = t
+    c.commit()
+    peers = _voice_peers(c, room)
+    c.close()
+    return jsonify({"ok": True, "nick": canon, "joined": joined, "peers": peers,
+                    "room": {"id": room[0], "name": room[1], "host": room[2]}})
+
+
+@app.route("/api/voice/ping", methods=["POST"])
+def voice_ping():
+    d = request.get_json(force=True) or {}
+    try:
+        room_id = int(d.get("room_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad room"}), 400
+    nick = (d.get("nick") or "Гость")[:20]
+    color = (d.get("color") or "#4CAF50")[:10]
+    c = db()
+    room = _voice_room(c, room_id)
+    if not room:
+        c.close()
+        return jsonify({"ok": False, "error": "no room"}), 404
+    t = _voice_touch(c, room_id, nick, color, d.get("pin"), d.get("muted"))
+    if t is None:
+        c.close()
+        return jsonify({"ok": False, "error": "banned"}), 403
+    c.commit()
+    peers = _voice_peers(c, room)
+    c.close()
+    return jsonify({"ok": True, "peers": peers})
+
+
+@app.route("/api/voice/leave", methods=["POST"])
+def voice_leave():
+    d = request.get_json(force=True, silent=True) or {}
+    try:
+        room_id = int(d.get("room_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False}), 400
+    nick = (d.get("nick") or "")[:20]
+    c = db()
+    for (onick,) in c.execute("SELECT nick FROM vpresence WHERE room_id=?", (room_id,)).fetchall():
+        if (onick or "").strip().lower() == nick.strip().lower():
+            c.execute("DELETE FROM vpresence WHERE room_id=? AND nick=?", (room_id, onick))
+    c.commit()
+    c.close()
+    return jsonify({"ok": True})
+
+
+def _voice_signal(kind):
+    d = request.get_json(force=True) or {}
+    try:
+        room_id = int(d.get("room_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad room"}), 400
+    frm = (d.get("from") or "Гость")[:20]
+    to = (d.get("to") or "")[:20]
+    payload = d.get("data")
+    if not to or payload is None:
+        return jsonify({"ok": False, "error": "bad signal"}), 400
+    if not isinstance(payload, str):
+        payload = str(payload)
+    if len(payload) > 120000:
+        return jsonify({"ok": False, "error": "too big"}), 400
+    c = db()
+    if _is_banned(c, frm):
+        c.close()
+        return jsonify({"ok": False, "error": "banned"}), 403
+    if not _voice_room(c, room_id):
+        c.close()
+        return jsonify({"ok": False, "error": "no room"}), 404
+    cur = c.execute("INSERT INTO vsignals (room_id,from_nick,to_nick,kind,payload,ts) VALUES (?,?,?,?,?,?)",
+                    (room_id, frm, to, kind, payload, time.time()))
+    c.execute("DELETE FROM vsignals WHERE room_id=? AND id NOT IN "
+              "(SELECT id FROM vsignals WHERE room_id=? ORDER BY id DESC LIMIT 500)", (room_id, room_id))
+    c.commit()
+    mid = cur.lastrowid
+    c.close()
+    return jsonify({"ok": True, "id": mid})
+
+
+@app.route("/api/voice/offer", methods=["POST"])
+def voice_offer():
+    return _voice_signal("offer")
+
+
+@app.route("/api/voice/answer", methods=["POST"])
+def voice_answer():
+    return _voice_signal("answer")
+
+
+@app.route("/api/voice/ice", methods=["POST"])
+def voice_ice():
+    return _voice_signal("ice")
+
+
+@app.route("/api/voice/inbox")
+def voice_inbox():
+    try:
+        room_id = int(request.args.get("room_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad room"}), 400
+    nick = (request.args.get("nick") or "")[:20]
+    after = int(request.args.get("after", 0))
+    # адресата сверяем в Python: SQLite LOWER() не умеет кириллицу в никах
+    c = db()
+    rows = c.execute("SELECT id,from_nick,to_nick,kind,payload FROM vsignals WHERE room_id=? AND id>? ORDER BY id LIMIT 100",
+                     (room_id, after)).fetchall()
+    c.close()
+    out = [{"id": r[0], "from": r[1], "kind": r[3], "data": r[4]} for r in rows
+           if (r[2] or "").strip().lower() == nick.strip().lower()]
+    return jsonify(out)
+
+
+@app.route("/api/voice/messages")
+def voice_msgs_get():
+    try:
+        room_id = int(request.args.get("room_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad room"}), 400
+    after = int(request.args.get("after", 0))
+    c = db()
+    rows = c.execute("SELECT id,nick,color,text,ts,admin FROM vmsgs WHERE room_id=? AND id>? ORDER BY id DESC LIMIT 50",
+                     (room_id, after)).fetchall()
+    c.close()
+    rows.reverse()
+    return jsonify([{"id": r[0], "nick": r[1], "color": r[2], "text": r[3], "ts": r[4], "admin": r[5] or 0} for r in rows])
+
+
+@app.route("/api/voice/messages", methods=["POST"])
+def voice_msg_post():
+    d = request.get_json(force=True) or {}
+    try:
+        room_id = int(d.get("room_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "bad room"}), 400
+    nick = (d.get("nick") or "Гость")[:20]
+    color = (d.get("color") or "#4CAF50")[:10]
+    text = (d.get("text") or "")[:500].strip()
+    if not text:
+        return jsonify({"ok": False}), 400
+    c = db()
+    if _is_banned(c, nick):
+        c.close()
+        return jsonify({"ok": False, "error": "banned"}), 403
+    if not _voice_room(c, room_id):
+        c.close()
+        return jsonify({"ok": False, "error": "no room"}), 404
+    is_admin = 1 if _pin_ok(c, d.get("pin")) else 0
+    cur = c.execute("INSERT INTO vmsgs (room_id,nick,color,text,ts,admin) VALUES (?,?,?,?,?,?)",
+                    (room_id, nick, color, text, time.time(), is_admin))
+    c.execute("DELETE FROM vmsgs WHERE room_id=? AND id NOT IN "
+              "(SELECT id FROM vmsgs WHERE room_id=? ORDER BY id DESC LIMIT 200)", (room_id, room_id))
+    c.commit()
+    mid = cur.lastrowid
+    c.close()
+    return jsonify({"ok": True, "id": mid})
+
+
+# ---------- Мини-форум без регистрации (вместо ErikTalk) ----------
+# Ник, цвет и фото-аватарка живут у гостя в браузере и присылаются с сообщением.
+# Галочка ✓ — только с PIN админа (тот же, что в админке), чтобы никто не
+# притворялся Erik. Смайлики-колобки из аськи в тексте: [kb:smile.gif]
+
+def _forum_avatar(v):
+    v = str(v or "")
+    if len(v) > 90000:
+        return ""
+    for pref in ("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"):
+        if v.startswith(pref):
+            return v
+    return ""
+
+
+def _forum_seed(c):
+    if c.execute("SELECT COUNT(*) FROM forum_topics").fetchone()[0]:
+        return
+    now = time.time()
+    seeds = [
+        ("🎄 Добро пожаловать на мини-форум!", "Mita", "#ff5a8a",
+         "Привет! Это наш новогодний мини-форум, регистрация не нужна — просто напиши свой ник, поставь фото, если хочешь, и общайся [kb:ded_moroz.gif] Смайлики-колобки из аськи — кнопкой под сообщением!"),
+        ("🎅 Что попросите у Деда Мороза?", "Mita", "#ff5a8a",
+         "Расскажите, что загадали на Новый год [kb:santa.gif]"),
+        ("🎮 Старые игры: Денди, Сега, GTA", "Mita", "#ff5a8a",
+         "Кто во что играл в детстве? Я люблю старые игры [kb:gamer.gif]"),
+    ]
+    for title, nick, color, text in seeds:
+        cur = c.execute("INSERT INTO forum_topics (title,nick,color,avatar,admin,created,updated) VALUES (?,?,?,?,0,?,?)",
+                        (title, nick, color, "", now, now))
+        c.execute("INSERT INTO forum_posts (topic_id,nick,color,avatar,text,admin,ts) VALUES (?,?,?,?,?,0,?)",
+                  (cur.lastrowid, nick, color, "", text, now))
+    c.commit()
+
+
+@app.route("/api/forum/topics")
+def forum_topics():
+    c = db()
+    _forum_seed(c)
+    rows = c.execute(
+        "SELECT t.id,t.title,t.nick,t.color,t.avatar,t.admin,t.created,t.updated,"
+        "(SELECT COUNT(*) FROM forum_posts p WHERE p.topic_id=t.id),"
+        "(SELECT nick FROM forum_posts p WHERE p.topic_id=t.id ORDER BY p.id DESC LIMIT 1) "
+        "FROM forum_topics t ORDER BY t.updated DESC LIMIT 100").fetchall()
+    c.close()
+    return jsonify([{"id": r[0], "title": r[1], "nick": r[2], "color": r[3], "avatar": r[4] or "",
+                     "admin": r[5] or 0, "created": r[6], "updated": r[7], "posts": r[8],
+                     "last_nick": r[9] or r[2]} for r in rows])
+
+
+@app.route("/api/forum/topics", methods=["POST"])
+def forum_topic_create():
+    d = request.get_json(force=True) or {}
+    nick = (str(d.get("nick") or "Гость").strip() or "Гость")[:20]
+    color = (str(d.get("color") or "#4CAF50"))[:10]
+    title = str(d.get("title") or "").strip()[:90]
+    text = str(d.get("text") or "").strip()[:1500]
+    if not title or not text:
+        return jsonify({"ok": False, "error": "empty"}), 400
+    c = db()
+    if _is_banned(c, nick):
+        c.close()
+        return jsonify({"ok": False, "error": "banned"}), 403
+    if c.execute("SELECT COUNT(*) FROM forum_topics").fetchone()[0] >= 500:
+        c.close()
+        return jsonify({"ok": False, "error": "too many"}), 400
+    is_admin = 1 if _pin_ok(c, d.get("pin")) else 0
+    avatar = _forum_avatar(d.get("avatar"))
+    now = time.time()
+    cur = c.execute("INSERT INTO forum_topics (title,nick,color,avatar,admin,created,updated) VALUES (?,?,?,?,?,?,?)",
+                    (title, nick, color, avatar, is_admin, now, now))
+    tid = cur.lastrowid
+    c.execute("INSERT INTO forum_posts (topic_id,nick,color,avatar,text,admin,ts) VALUES (?,?,?,?,?,?,?)",
+              (tid, nick, color, avatar, text, is_admin, now))
+    c.commit()
+    c.close()
+    return jsonify({"ok": True, "id": tid, "admin": is_admin})
+
+
+@app.route("/api/forum/topics/<int:tid>")
+def forum_topic_get(tid):
+    c = db()
+    _forum_seed(c)
+    t = c.execute("SELECT id,title,nick,color,avatar,admin,created,updated FROM forum_topics WHERE id=?", (tid,)).fetchone()
+    if not t:
+        c.close()
+        return jsonify({"ok": False, "error": "no topic"}), 404
+    rows = c.execute("SELECT id,nick,color,avatar,text,admin,ts FROM forum_posts WHERE topic_id=? ORDER BY id LIMIT 300",
+                     (tid,)).fetchall()
+    c.close()
+    return jsonify({"topic": {"id": t[0], "title": t[1], "nick": t[2], "color": t[3], "avatar": t[4] or "",
+                              "admin": t[5] or 0, "created": t[6], "updated": t[7]},
+                    "posts": [{"id": r[0], "nick": r[1], "color": r[2], "avatar": r[3] or "", "text": r[4],
+                               "admin": r[5] or 0, "ts": r[6]} for r in rows]})
+
+
+@app.route("/api/forum/topics/<int:tid>/posts", methods=["POST"])
+def forum_post_create(tid):
+    d = request.get_json(force=True) or {}
+    nick = (str(d.get("nick") or "Гость").strip() or "Гость")[:20]
+    color = (str(d.get("color") or "#4CAF50"))[:10]
+    text = str(d.get("text") or "").strip()[:1500]
+    if not text:
+        return jsonify({"ok": False, "error": "empty"}), 400
+    c = db()
+    if _is_banned(c, nick):
+        c.close()
+        return jsonify({"ok": False, "error": "banned"}), 403
+    if not c.execute("SELECT id FROM forum_topics WHERE id=?", (tid,)).fetchone():
+        c.close()
+        return jsonify({"ok": False, "error": "no topic"}), 404
+    is_admin = 1 if _pin_ok(c, d.get("pin")) else 0
+    avatar = _forum_avatar(d.get("avatar"))
+    now = time.time()
+    cur = c.execute("INSERT INTO forum_posts (topic_id,nick,color,avatar,text,admin,ts) VALUES (?,?,?,?,?,?,?)",
+                    (tid, nick, color, avatar, text, is_admin, now))
+    c.execute("UPDATE forum_topics SET updated=? WHERE id=?", (now, tid))
+    c.commit()
+    pid = cur.lastrowid
+    c.close()
+    return jsonify({"ok": True, "id": pid, "admin": is_admin})
+
+
+
 @app.route("/")
 def index():
-    return "ErikTalk API is running 💬"
+    return "Erik New Year API is running 🎄"
 
+
+application = app  # для uWSGI (AlwaysData)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
