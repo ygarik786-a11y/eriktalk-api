@@ -687,9 +687,10 @@ def voice_msg_post():
 # притворялся Erik. Смайлики-колобки из аськи в тексте: [kb:smile.gif]
 
 def _forum_avatar(v):
-    v = str(v or "")
-    if len(v) > 90000:
-        return ""
+    v = str(v or "").strip()
+    if v and len(v) <= 8 and "<" not in v and ">" not in v:
+        return v
+    return "🎅"
     for pref in ("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"):
         if v.startswith(pref):
             return v
