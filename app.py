@@ -702,6 +702,8 @@ def voice_msg_post():
 
 def _forum_avatar(v):
     v = str(v or "").strip()
+    if v in ("erik1", "erik2"):
+        return v
     if v and len(v) <= 8 and "<" not in v and ">" not in v:
         return v
     return "🎅"
@@ -787,6 +789,8 @@ def forum_profile():
         c.close(); return jsonify({"error": "Сначала войди"}), 401
     bio = str(d.get("bio") or "").strip()[:160]
     avatar = _forum_avatar(d.get("avatar")) if d.get("avatar") else user[2]
+    if avatar in ("erik1", "erik2") and user[0].lower() != "erik":
+        avatar = "🎅"
     c.execute("UPDATE forum_users SET bio=?, avatar=? WHERE token=?", (bio, avatar, str(d.get("token"))))
     c.commit(); c.close()
     return jsonify({"ok": True, "bio": bio, "avatar": avatar})
