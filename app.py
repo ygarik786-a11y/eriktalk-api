@@ -1,6 +1,6 @@
 from flask import Flask, request, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
-import secrets
+import secrets, hmac, hashlib, base64, json as _json
 from werkzeug.security import generate_password_hash, check_password_hash
 import secrets
 import sqlite3, time, os, hashlib, secrets
@@ -739,11 +739,28 @@ def _forum_seed(c):
 
 
 
+
+def _forum_token(u):
+    payload = base64.urlsafe_b64encode(_json.dumps(u, ensure_ascii=False).encode()).decode().rstrip("=")
+    sig = hmac.new(b"eyl-forum-erik-secret", payload.encode(), hashlib.sha256).hexdigest()[:32]
+    return payload + "." + sig
+
+def _forum_from_token(token):
+    try:
+        payload, sig = str(token).rsplit(".", 1)
+        good = hmac.new(b"eyl-forum-erik-secret", payload.encode(), hashlib.sha256).hexdigest()[:32]
+        if not hmac.compare_digest(sig, good):
+            return None
+        u = _json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        return (u["nick"], u.get("color"), u.get("avatar"), u.get("admin") or 0, u.get("bio") or "")
+    except Exception:
+        return None
+
 def _forum_user(c, d):
     token = str((d or {}).get("token") or "")
     if not token:
         return None
-    return c.execute("SELECT nick,color,avatar,admin,bio FROM forum_users WHERE token=?", (token,)).fetchone()
+    return _forum_from_token(token) or c.execute("SELECT nick,color,avatar,admin,bio FROM forum_users WHERE token=?", (token,)).fetchone()
 
 @app.route("/api/forum/register", methods=["POST"])
 def forum_register():
@@ -758,7 +775,7 @@ def forum_register():
     color = (str(d.get("color") or "#4CAF50"))[:10]
     avatar = _forum_avatar(d.get("avatar"))
     is_admin = 1 if _pin_ok(c, d.get("pin")) else 0
-    token = secrets.token_urlsafe(24)
+    token = _forum_token({"nick": nick, "color": color, "avatar": avatar, "admin": is_admin, "bio": ""})
     try:
         c.execute("INSERT INTO forum_users (nick,pass_hash,color,avatar,admin,token,created) VALUES (?,?,?,?,?,?,?)",
                   (nick, generate_password_hash(password), color, avatar, is_admin, token, time.time()))
@@ -777,7 +794,8 @@ def forum_login():
     u = c.execute("SELECT nick,pass_hash,color,avatar,admin,bio FROM forum_users WHERE nick=?", (nick,)).fetchone()
     if not u or not check_password_hash(u[1], password):
         c.close(); return jsonify({"error": "Неверный ник или пароль"}), 401
-    token = secrets.token_urlsafe(24)
+    _av = (u[3] if u[3] in ("erik1", "erik2") else "erik1") if u[0].lower() == "erik" else u[3]
+    token = _forum_token({"nick": u[0], "color": u[2], "avatar": _av, "admin": 1 if u[0].lower() == "erik" else u[4] or 0, "bio": u[5] or ""})
     c.execute("UPDATE forum_users SET token=?, admin=CASE WHEN lower(nick)='erik' THEN 1 ELSE admin END, avatar=CASE WHEN lower(nick)='erik' AND avatar NOT IN ('erik1','erik2') THEN 'erik1' ELSE avatar END WHERE nick=?", (token, nick)); c.commit(); c.close()
     return jsonify({"ok": True, "token": token, "nick": u[0], "color": u[2], "avatar": (u[3] if u[3] in ("erik1","erik2") else "erik1") if u[0].lower()=="erik" else u[3], "admin": (1 if u[0].lower()=="erik" else u[4] or 0), "bio": u[5] or ""})
 
@@ -793,7 +811,7 @@ def forum_profile():
         avatar = "🎅"
     c.execute("UPDATE forum_users SET bio=?, avatar=? WHERE token=?", (bio, avatar, str(d.get("token"))))
     c.commit(); c.close()
-    return jsonify({"ok": True, "bio": bio, "avatar": avatar})
+    return jsonify({"ok": True, "bio": bio, "avatar": avatar, "token": _forum_token({"nick": user[0], "color": user[1], "avatar": avatar, "admin": user[3] or 0, "bio": bio})})
 
 @app.route("/api/forum/topics")
 def forum_topics():
